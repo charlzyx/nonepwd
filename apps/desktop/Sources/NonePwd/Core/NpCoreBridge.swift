@@ -183,6 +183,27 @@ public enum NpCoreBridge {
         return try invoke("generate_totp", args: ["input": input, "timestampMs": ms])
     }
 
+    public static func parseOtpInput(_ input: String) throws -> ParsedTotpConfig {
+        try invoke("parse_otp_input", args: ["input": input])
+    }
+
+    public static func buildOtpAuthUri(
+        secret: String,
+        account: String? = nil,
+        issuer: String? = nil,
+        digits: Int? = nil,
+        period: Int? = nil,
+        algorithm: String? = nil
+    ) throws -> String {
+        var args: [String: Any] = ["secret": secret]
+        if let account, !account.isEmpty { args["account"] = account }
+        if let issuer, !issuer.isEmpty { args["issuer"] = issuer }
+        if let digits { args["digits"] = digits }
+        if let period { args["period"] = period }
+        if let algorithm, !algorithm.isEmpty { args["algorithm"] = algorithm }
+        return try invoke("build_otp_auth_uri", args: args)
+    }
+
     public static func generatePassword(
         length: Int = 20,
         uppercase: Bool = true,

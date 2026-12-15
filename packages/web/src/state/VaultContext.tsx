@@ -296,6 +296,7 @@ interface VaultContextValue {
     password?: string;
   }): Promise<ImapAccountPublic>;
   deleteImapAccount(id: string): Promise<void>;
+  revealImapPassword(accountId: string, masterPassword: string, secretKeyOverride?: string): Promise<string>;
   testImapConfig(params: {
     id?: string;
     host: string;
@@ -346,6 +347,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const sessionTokenRef = useRef<string | null>(null);
   const rootKeyRef = useRef<Uint8Array | null>(null);
   const emailPrivKeyRef = useRef<string | null>(null);
+  const secretKeyRef = useRef<string | null>(null);
   const vaultKeysRef = useRef<Map<string, Uint8Array>>(new Map());
   const syncCursorRef = useRef<string | null>(null);
   const syncEpochRef = useRef<number | null>(null);
@@ -682,6 +684,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       sessionTokenRef.current = res.token;
       rootKeyRef.current = rootKeyBytes;
       emailPrivKeyRef.current = emailKp.privateKeyPkcs8B64;
+      secretKeyRef.current = secretKey;
 
       if (rememberDevice) {
         saveTrustedDevice({ email: res.account.email, secretKey });
@@ -737,6 +740,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       sessionTokenRef.current = loginRes.token;
       rootKeyRef.current = fromBase64Url(keyset.rootKeyB64);
       emailPrivKeyRef.current = keyset.emailPrivateKeyPkcs8B64;
+      secretKeyRef.current = secretKey;
 
       if (rememberDevice) {
         saveTrustedDevice({ email: loginRes.account.email, secretKey });
@@ -763,6 +767,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     sessionTokenRef.current = null;
     rootKeyRef.current = null;
     emailPrivKeyRef.current = null;
+    secretKeyRef.current = null;
     vaultKeysRef.current = new Map();
     syncCursorRef.current = null;
     syncEpochRef.current = null;
@@ -1235,6 +1240,41 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [apiFetch, refreshAll]
   );
 
+  const revealImapPassword = useCallback<VaultContextValue['revealImapPassword']>(
+    async (accountId, masterPassword, secretKeyOverride) => {
+      if (!masterPassword) {
+        throw new Error('请输入主密码');
+      }
+      const sk = (secretKeyOverride ?? secretKeyRef.current ?? trustedSecretKey ?? '').trim();
+      if (!sk) {
+        throw new Error('缺少 Secret Key，请重新解锁密码库后再试');
+      }
+      const params = await apiFetch<{
+        initialized: boolean;
+        kdfSalt?: string;
+        kdfIterations?: number;
+      }>('/api/auth/params');
+      if (!params.initialized || !params.kdfSalt || !params.kdfIterations) {
+        throw new Error('服务端尚未初始化');
+      }
+      const { authVerifierB64 } = await deriveAccountKeys(
+        masterPassword,
+        sk,
+        params.kdfSalt,
+        clampKdfIterations(params.kdfIterations)
+      );
+      const res = await apiFetch<{ ok: boolean; password: string }>(
+        `/api/imap/accounts/${encodeURIComponent(accountId)}/reveal`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ authVerifier: authVerifierB64 }),
+        }
+      );
+      return res.password;
+    },
+    [apiFetch, trustedSecretKey]
+  );
+
   const testImapConfig = useCallback<VaultContextValue['testImapConfig']>(
     async (params) => {
       return apiFetch<{ ok: boolean; messages?: number; error?: string }>('/api/imap/test', {
@@ -1461,6 +1501,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       saveImapConfig,
       saveImapAccount,
       deleteImapAccount,
+      revealImapPassword,
       testImapConfig,
       syncImapNow,
       addGroup,
@@ -1512,6 +1553,7 @@ export const VaultProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       saveImapConfig,
       saveImapAccount,
       deleteImapAccount,
+      revealImapPassword,
       testImapConfig,
       syncImapNow,
       addGroup,

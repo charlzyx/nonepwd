@@ -669,6 +669,23 @@ public struct ImapTestResponse: Decodable, Sendable {
     public let error: String?
 }
 
+public struct ImapRevealResponse: Decodable, Sendable {
+    public let ok: Bool
+    public let id: String?
+    public let username: String?
+    public let host: String?
+    public let password: String
+}
+
+public struct ParsedTotpConfig: Codable, Equatable, Sendable {
+    public let secret: String
+    public let issuer: String?
+    public let account: String?
+    public let algorithm: String
+    public let digits: Int
+    public let period: Int
+}
+
 public struct TotpResult: Codable, Equatable, Sendable {
     public let code: String
     public let period: Int

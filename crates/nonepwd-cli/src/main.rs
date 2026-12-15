@@ -41,6 +41,7 @@ fn is_boolean_flag(name: &str) -> bool {
             | "connect"
             | "no-newline"
             | "otp"
+            | "uri"
             | "reveal"
             | "yes"
             | "env-all"
@@ -390,11 +391,13 @@ Usage:
   np item delete <item> [--vault <v>]
   np import <file> [--format csv|totp] [--vault Personal] [--no-dedupe] [--json]
   np read <np://vault/item/field | op://vault/item/field> [-n|--no-newline] [-o|--out-file <path>]
-  np otp <item> [--vault <v>] [--format json]
+  np otp <item> [--vault <v>] [--uri] [--format json]
+  np export-otp <path> [--format txt|2fas]
   np run [--env-file <path>] -- <command> [args...]        (resolves both np:// and op:// references)
   np inject [-i <inputFile>] [-o <outputFile>]             (resolves both {{ np://... }} and {{ op://... }})
   np alias list [--json] | np alias create --for <domain> [--json] | np alias toggle <alias>
   np mail list [--json] | np mail otp [--domain <d>] [--alias <a>] [--wait <sec>] [--json]
+  np mail imap-list [--json] | np mail imap-reveal [<id-or-email>] [--password <pass>] [--json]
   np service-account list | create <name> --vault <v1> [--vault <v2>] [--json] | revoke <id>
   np server [--host 127.0.0.1] [--port 8787] [--data-dir ~/.nonepwd/data]
   np serve --connect [--host 127.0.0.1] [--port 8788] [--token <tok>]
@@ -424,6 +427,7 @@ fn run() -> Result<i32, String> {
 
     let as_json = has_flag(&parsed, "json")
         || (cmd != "import"
+            && cmd != "export-otp"
             && first_flag(&parsed, "format").is_some_and(|f| f.eq_ignore_ascii_case("json")));
     let config_dir = first_flag(&parsed, "config-dir").map(str::to_string);
     let mut client = NonePwdClient::new(
@@ -838,12 +842,44 @@ fn run() -> Result<i32, String> {
                 .positionals
                 .get(1)
                 .ok_or("otp requires <item>")?;
-            let totp = client.get_totp(item_arg, first_flag(&parsed, "vault"))?;
-            if as_json {
-                println!("{}", serde_json::to_string(&totp).unwrap());
+            if has_flag(&parsed, "uri") {
+                let uri = client.get_totp_uri(item_arg, first_flag(&parsed, "vault"))?;
+                if as_json {
+                    println!("{}", serde_json::to_string(&serde_json::json!({ "uri": uri })).unwrap());
+                } else {
+                    println!("{uri}");
+                }
             } else {
-                println!("{}", totp.code);
+                let totp = client.get_totp(item_arg, first_flag(&parsed, "vault"))?;
+                if as_json {
+                    println!("{}", serde_json::to_string(&totp).unwrap());
+                } else {
+                    println!("{}", totp.code);
+                }
             }
+            Ok(0)
+        }
+
+        "export-otp" => {
+            let out_path = parsed
+                .positionals
+                .get(1)
+                .map(String::as_str)
+                .or_else(|| first_flag(&parsed, "out"))
+                .ok_or("export-otp requires <output-path>")?;
+            let fmt = first_flag(&parsed, "format").unwrap_or_else(|| {
+                if out_path.ends_with(".2fas") || out_path.ends_with(".json") {
+                    "2fas"
+                } else {
+                    "txt"
+                }
+            });
+            let (bytes, count) = client.export_totp(fmt)?;
+            write_secret_file(out_path, &bytes)
+                .map_err(|e| format!("Failed writing 2FA export to {out_path}: {e}"))?;
+            eprintln!(
+                "Exported {count} TOTP entries to {out_path} (mode 0600). Remember to securely delete this plaintext file after migrating."
+            );
             Ok(0)
         }
 
@@ -1011,6 +1047,45 @@ fn run() -> Result<i32, String> {
                         );
                     } else {
                         println!("{}", email.payload.otp_code.as_deref().unwrap_or(""));
+                    }
+                    Ok(0)
+                }
+                "imap-list" => {
+                    let accounts = client.list_imap_accounts()?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&accounts).unwrap());
+                    } else if accounts.is_empty() {
+                        println!("No IMAP accounts configured.");
+                    } else {
+                        for a in accounts {
+                            println!(
+                                "{}\t{}\t{}\t{}:{}\t{}",
+                                a.id,
+                                a.label,
+                                a.username,
+                                a.host,
+                                a.port,
+                                a.status
+                            );
+                        }
+                    }
+                    Ok(0)
+                }
+                "imap-reveal" => {
+                    let target = parsed.positionals.get(2).map(String::as_str);
+                    let env_pw = env::var("NONEPWD_MASTER_PASSWORD").ok();
+                    let password = first_flag(&parsed, "password")
+                        .or(env_pw.as_deref())
+                        .ok_or("mail imap-reveal requires --password <masterPassword> or NONEPWD_MASTER_PASSWORD")?;
+                    let revealed = client.reveal_imap_password(
+                        target,
+                        password,
+                        first_flag(&parsed, "secret-key"),
+                    )?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&revealed).unwrap());
+                    } else {
+                        println!("{}", revealed.password);
                     }
                     Ok(0)
                 }

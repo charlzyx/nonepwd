@@ -37,6 +37,7 @@ import {
   getImapAccountById,
   listImapAccounts,
   resolveImapTestParams,
+  revealImapAccountPassword,
   saveImapAccount,
   syncNextDueImapAccount,
   testImapConnection,
@@ -1391,6 +1392,62 @@ export function createCfApp(): Hono<{ Bindings: CfServerEnv }> {
       imap: computeAggregateImapConfig(accounts),
     });
   });
+
+  async function handleImapReveal(
+    c: Context<{ Bindings: CfServerEnv }>,
+    pathId?: string
+  ): Promise<Response> {
+    const ownerOrRes = await requireOwner(c);
+    if (ownerOrRes instanceof Response) return ownerOrRes;
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      id?: string;
+      authVerifier?: string;
+      authHash?: string;
+    };
+    const verifier = (body.authVerifier ?? body.authHash ?? '').trim();
+    if (!verifier) {
+      return c.json({ error: 'Missing authVerifier' }, 400);
+    }
+
+    const account = await c.env.DB.prepare(
+      'SELECT auth_verifier_hash, cf_webhook_secret FROM account WHERE id = 1'
+    ).first<{ auth_verifier_hash: string; cf_webhook_secret: string }>();
+    if (!account) {
+      return c.json({ error: 'Account not initialized' }, 404);
+    }
+
+    if (!(await verifySecret(verifier, account.auth_verifier_hash))) {
+      return c.json({ error: 'Invalid credentials' }, 401);
+    }
+
+    const explicitImapKey = c.env.IMAP_ENCRYPTION_KEY?.trim() || undefined;
+    const targetId = pathId ?? body.id;
+    try {
+      const revealed = await revealImapAccountPassword(
+        c.env.DB,
+        explicitImapKey ?? account.cf_webhook_secret,
+        explicitImapKey ? account.cf_webhook_secret : undefined,
+        targetId
+      );
+      c.header('Cache-Control', 'no-store');
+      return c.json({
+        ok: true,
+        id: revealed.id,
+        username: revealed.username,
+        host: revealed.host,
+        password: revealed.password,
+      });
+    } catch (err) {
+      if (err instanceof ImapAccountValidationError) {
+        return c.json({ error: err.message }, err.statusCode);
+      }
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  }
+
+  app.post('/api/imap/reveal', (c) => handleImapReveal(c));
+  app.post('/api/imap/accounts/:id/reveal', (c) => handleImapReveal(c, c.req.param('id')));
 
   app.post('/api/imap/test', async (c) => {
     const ownerOrRes = await requireOwner(c);

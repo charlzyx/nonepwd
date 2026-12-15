@@ -12,7 +12,7 @@ use nonepwd_core::generator::{generate_password, PasswordOptions};
 use nonepwd_core::otp_extractor::domains_match;
 use nonepwd_core::random::{random_bytes, random_id};
 use nonepwd_core::secret_ref::{parse_secret_ref, resolve_item_field};
-use nonepwd_core::totp::{generate_totp, TotpResult};
+use nonepwd_core::totp::{build_otp_auth_uri, generate_totp, parse_otp_input, TotpAlgorithm, TotpResult};
 use nonepwd_core::totp_import::{
     parse_authenticator_export, plan_totp_import, TotpImportAction,
 };
@@ -150,6 +150,31 @@ pub struct ServiceAccountRecord {
     pub vault_ids: Vec<String>,
     pub created_at: String,
     pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapAccountRecord {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
+    pub username: String,
+    pub has_password: bool,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub last_sync_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapRevealOutput {
+    pub id: String,
+    pub username: String,
+    pub host: String,
+    pub password: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1147,6 +1172,142 @@ impl NonePwdClient {
         generate_totp(secret, now_ms)
     }
 
+    pub fn build_canonical_otp_uri_for_item(item: &VaultItemPayload) -> Option<String> {
+        let raw = item.totp.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let parsed = parse_otp_input(raw).ok()?;
+        let issuer = parsed
+            .issuer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let t = item.title.trim();
+                if t.is_empty() { None } else { Some(t) }
+            })
+            .unwrap_or("NonePwd");
+        let account = parsed
+            .account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| item.username.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| item.email_alias.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                let t = item.title.trim();
+                if t.is_empty() { None } else { Some(t) }
+            })
+            .unwrap_or("account");
+        Some(build_otp_auth_uri(
+            &parsed.secret,
+            Some(account),
+            Some(issuer),
+            Some(parsed.digits),
+            Some(parsed.period),
+            Some(parsed.algorithm),
+        ))
+    }
+
+    pub fn get_totp_uri(&mut self, item_ref: &str, vault_ref: Option<&str>) -> Result<String, String> {
+        self.sync()?;
+        let item = self.find_item(item_ref, vault_ref)?;
+        Self::build_canonical_otp_uri_for_item(&item.payload)
+            .ok_or_else(|| format!("Item \"{}\" has no valid TOTP secret configured", item.payload.title))
+    }
+
+    pub fn export_totp(&mut self, format: &str) -> Result<(Vec<u8>, usize), String> {
+        self.sync()?;
+        let mut entries = Vec::new();
+        for item in &self.items {
+            let Some(raw) = item.payload.totp.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Ok(parsed) = parse_otp_input(raw) else {
+                continue;
+            };
+            let issuer = parsed
+                .issuer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let t = item.payload.title.trim();
+                    if t.is_empty() { None } else { Some(t) }
+                })
+                .unwrap_or("NonePwd")
+                .to_string();
+            let account = parsed
+                .account
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| item.payload.username.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .or_else(|| item.payload.email_alias.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .unwrap_or(&issuer)
+                .to_string();
+            let uri = build_otp_auth_uri(
+                &parsed.secret,
+                Some(&account),
+                Some(&issuer),
+                Some(parsed.digits),
+                Some(parsed.period),
+                Some(parsed.algorithm),
+            );
+            entries.push((issuer, account, parsed, uri));
+        }
+
+        let count = entries.len();
+        if format.eq_ignore_ascii_case("2fas") || format.eq_ignore_ascii_case("json") {
+            let services: Vec<serde_json::Value> = entries
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (issuer, account, parsed, uri))| {
+                    let alg = match parsed.algorithm {
+                        TotpAlgorithm::SHA1 => "SHA1",
+                        TotpAlgorithm::SHA256 => "SHA256",
+                        TotpAlgorithm::SHA512 => "SHA512",
+                    };
+                    let label = format!("{issuer}:{account}");
+                    serde_json::json!({
+                        "name": issuer,
+                        "secret": parsed.secret,
+                        "order": { "position": idx },
+                        "otp": {
+                            "link": uri,
+                            "label": label,
+                            "account": account,
+                            "issuer": issuer,
+                            "digits": parsed.digits,
+                            "period": parsed.period,
+                            "algorithm": alg,
+                            "tokenType": "TOTP",
+                            "source": "Link",
+                        }
+                    })
+                })
+                .collect();
+            let root = serde_json::json!({
+                "schemaVersion": 4,
+                "appVersionCode": 4000000,
+                "appVersionName": "NonePwd",
+                "appOrigin": "nonepwd",
+                "groups": [],
+                "services": services,
+            });
+            let bytes = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
+            Ok((bytes, count))
+        } else {
+            let mut out = String::new();
+            for (_, _, _, uri) in entries {
+                out.push_str(&uri);
+                out.push('\n');
+            }
+            Ok((out.into_bytes(), count))
+        }
+    }
+
     pub fn resolve_secret_ref(&mut self, uri: &str) -> Result<String, String> {
         self.sync()?;
         let parsed = parse_secret_ref(uri)?;
@@ -1472,5 +1633,69 @@ impl NonePwdClient {
         let path = format!("/api/service-accounts/{id}");
         let _: serde_json::Value = self.request_json("DELETE", &path, None, false)?;
         Ok(())
+    }
+
+    pub fn list_imap_accounts(&mut self) -> Result<Vec<ImapAccountRecord>, String> {
+        self.ensure_authenticated()?;
+        let resp: serde_json::Value = self.request_json("GET", "/api/imap", None, false)?;
+        if let Some(arr) = resp.get("accounts") {
+            return serde_json::from_value(arr.clone()).map_err(|e| e.to_string());
+        }
+        Ok(Vec::new())
+    }
+
+    pub fn reveal_imap_password(
+        &mut self,
+        id_or_email: Option<&str>,
+        password: &str,
+        secret_key_opt: Option<&str>,
+    ) -> Result<ImapRevealOutput, String> {
+        self.ensure_authenticated()?;
+        if self.active_mode != "owner" {
+            return Err("Only owner session can reveal IMAP app passwords".into());
+        }
+
+        let cfg = load_config(self.config_dir.as_deref());
+        let env_sk = std::env::var("NONEPWD_SECRET_KEY").ok().filter(|s| !s.is_empty());
+        let secret_key = secret_key_opt
+            .map(str::to_string)
+            .or(cfg.secret_key)
+            .or(env_sk)
+            .ok_or_else(|| "Secret Key (NP3-...) is required to verify master password".to_string())?;
+
+        let params: serde_json::Value = self.request_json("GET", "/api/auth/params", None, true)?;
+        if !params["initialized"].as_bool().unwrap_or(false) {
+            return Err("Server is not initialized.".into());
+        }
+        let kdf_salt = params["kdfSalt"].as_str().ok_or("Missing kdfSalt")?;
+        let raw_iter = params["kdfIterations"].as_u64().ok_or("Missing kdfIterations")?;
+        let kdf_iter = (raw_iter as u32).clamp(MIN_KDF_ITERATIONS, MAX_KDF_ITERATIONS);
+
+        let (_muk, auth_verifier) =
+            derive_account_keys_raw(password, &secret_key, kdf_salt, kdf_iter)?;
+
+        let path = if let Some(target) = id_or_email.map(str::trim).filter(|s| !s.is_empty()) {
+            let accounts = self.list_imap_accounts().unwrap_or_default();
+            let resolved_id = accounts
+                .iter()
+                .find(|a| {
+                    a.id == target
+                        || a.username.eq_ignore_ascii_case(target)
+                        || a.label.eq_ignore_ascii_case(target)
+                })
+                .map(|a| a.id.clone())
+                .unwrap_or_else(|| target.to_string());
+            format!("/api/imap/accounts/{resolved_id}/reveal")
+        } else {
+            "/api/imap/reveal".to_string()
+        };
+
+        let resp: serde_json::Value = self.request_json(
+            "POST",
+            &path,
+            Some(&serde_json::json!({ "authVerifier": auth_verifier })),
+            false,
+        )?;
+        serde_json::from_value(resp).map_err(|e| format!("Invalid reveal response: {e}"))
     }
 }

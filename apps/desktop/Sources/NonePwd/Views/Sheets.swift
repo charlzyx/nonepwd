@@ -1634,6 +1634,14 @@ public struct ImapSettingsSheet: View {
     @State private var errorMsg: String?
     @State private var loadedInitial = false
 
+    @State private var revealedPasswords: [String: String] = [:]
+    @State private var revealHideTasks: [String: Task<Void, Never>] = [:]
+    @State private var revealTargetAccount: ImapAccountPublic? = nil
+    @State private var revealAutoCopy = false
+    @State private var verifyMasterPassword = ""
+    @State private var verifyingReveal = false
+    @State private var revealErrorMsg: String? = nil
+
     private let presets: [(label: String, host: String, port: String)] = [
         ("QQ 邮箱", "imap.qq.com", "993"),
         ("Gmail", "imap.gmail.com", "993"),
@@ -1854,7 +1862,52 @@ public struct ImapSettingsSheet: View {
                                                 Text("· 已加密保存")
                                                     .font(.system(size: 11))
                                                     .foregroundStyle(Color(red: 0.14, green: 0.62, blue: 0.30))
+                                                Spacer()
+                                                if let editId = editingAccountId,
+                                                   let editingAcct = store.imapAccounts.first(where: { $0.id == editId })
+                                                {
+                                                    if let revealed = revealedPasswords[editId] {
+                                                        Button {
+                                                            store.copySecret(revealed, label: "邮箱授权码", autoClear: true)
+                                                        } label: {
+                                                            Label("复制已保存授权码", systemImage: "doc.on.doc")
+                                                                .font(.system(size: 11, weight: .medium))
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                        .foregroundStyle(Color.accentColor)
+                                                    } else {
+                                                        Button {
+                                                            promptReveal(editingAcct, autoCopy: false)
+                                                        } label: {
+                                                            Label("查看已保存授权码", systemImage: "eye")
+                                                                .font(.system(size: 11, weight: .medium))
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                        .foregroundStyle(Color.accentColor)
+                                                    }
+                                                }
                                             }
+                                        }
+                                        if let editId = editingAccountId, let revealed = revealedPasswords[editId] {
+                                            HStack(spacing: 8) {
+                                                Text("当前已保存：\(revealed)")
+                                                    .font(.system(size: 11.5, design: .monospaced))
+                                                    .textSelection(.enabled)
+                                                    .foregroundStyle(.primary)
+                                                Spacer()
+                                                Button("隐藏") {
+                                                    hideRevealedPassword(for: editId)
+                                                }
+                                                .buttonStyle(.plain)
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.secondary)
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .fill(Color.accentColor.opacity(0.08))
+                                            )
                                         }
                                         BorderlessInputField(
                                             editingHasPassword
@@ -1990,6 +2043,12 @@ public struct ImapSettingsSheet: View {
                 }
             }
         }
+        .onDisappear {
+            clearAllRevealedPasswords()
+        }
+        .sheet(item: $revealTargetAccount) { target in
+            imapRevealVerifySheet(target)
+        }
     }
 
     @ViewBuilder
@@ -2046,6 +2105,51 @@ public struct ImapSettingsSheet: View {
                         ProgressView()
                             .controlSize(.small)
                             .padding(.horizontal, 4)
+                    }
+
+                    if account.hasPassword {
+                        let isRevealed = revealedPasswords[account.id] != nil
+                        Button {
+                            if isRevealed {
+                                hideRevealedPassword(for: account.id)
+                            } else {
+                                promptReveal(account, autoCopy: false)
+                            }
+                        } label: {
+                            Image(systemName: isRevealed ? "eye.slash" : "eye")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(isRevealed ? Color.accentColor : .primary)
+                                .frame(width: 26, height: 26)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(isRevealed ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusyRow)
+                        .help(isRevealed ? "隐藏邮箱授权码" : "验证身份并查看邮箱授权码")
+
+                        Button {
+                            if let pw = revealedPasswords[account.id] {
+                                store.copySecret(pw, label: "邮箱授权码", autoClear: true)
+                                testSuccess = true
+                                testMsg = "已复制「\(account.label.nilIfBlank ?? account.username)」的邮箱授权码（30 秒后自动清空剪贴板）"
+                            } else {
+                                promptReveal(account, autoCopy: true)
+                            }
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .frame(width: 26, height: 26)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(Color.primary.opacity(0.06))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBusyRow)
+                        .help("复制邮箱授权码")
                     }
 
                     Button {
@@ -2109,6 +2213,54 @@ public struct ImapSettingsSheet: View {
                 Text("上次同步：\(formatSyncTime(lastSync))")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
+            }
+
+            if let revealedPw = revealedPasswords[account.id] {
+                HStack(spacing: 8) {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.accentColor)
+
+                    Text(revealedPw)
+                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    Text("60s 后自动隐藏")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+
+                    Button {
+                        store.copySecret(revealedPw, label: "邮箱授权码", autoClear: true)
+                        testSuccess = true
+                        testMsg = "已复制「\(account.label.nilIfBlank ?? account.username)」的邮箱授权码（30 秒后自动清空剪贴板）"
+                    } label: {
+                        Text("复制")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(ApplePillButtonStyle(isProminent: true, height: 22, cornerRadius: 6))
+
+                    Button {
+                        hideRevealedPassword(for: account.id)
+                    } label: {
+                        Text("隐藏")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(ApplePillButtonStyle(isProminent: false, height: 22, cornerRadius: 6))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.75)
+                )
             }
         }
         .padding(.horizontal, 14)
@@ -2257,6 +2409,7 @@ public struct ImapSettingsSheet: View {
         defer { deletingAccountId = nil }
         do {
             try await store.deleteImapAccount(id: account.id)
+            hideRevealedPassword(for: account.id)
             if editingAccountId == account.id {
                 cancelEditing()
             }
@@ -2320,11 +2473,459 @@ public struct ImapSettingsSheet: View {
                 return
             }
             let display = updated.label.nilIfBlank ?? updated.username
+            hideRevealedPassword(for: updated.id)
             cancelEditing()
             testSuccess = true
             testMsg = "已保存邮箱账号「\(display)」"
         } catch {
             errorMsg = error.localizedDescription
+        }
+    }
+
+    // MARK: - Reveal IMAP Password Helpers
+
+    private func promptReveal(_ account: ImapAccountPublic, autoCopy: Bool) {
+        revealAutoCopy = autoCopy
+        verifyMasterPassword = ""
+        revealErrorMsg = nil
+        revealTargetAccount = account
+    }
+
+    private func storeRevealedPassword(_ password: String, for account: ImapAccountPublic) {
+        revealHideTasks[account.id]?.cancel()
+        revealedPasswords[account.id] = password
+        let accountId = account.id
+        revealHideTasks[accountId] = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(60))
+            if !Task.isCancelled {
+                revealedPasswords.removeValue(forKey: accountId)
+                revealHideTasks.removeValue(forKey: accountId)
+            }
+        }
+        if revealAutoCopy {
+            store.copySecret(password, label: "邮箱授权码", autoClear: true)
+            testSuccess = true
+            testMsg = "已复制「\(account.label.nilIfBlank ?? account.username)」的邮箱授权码（30 秒后自动清空剪贴板）"
+        }
+    }
+
+    private func hideRevealedPassword(for accountId: String) {
+        revealHideTasks[accountId]?.cancel()
+        revealHideTasks.removeValue(forKey: accountId)
+        revealedPasswords.removeValue(forKey: accountId)
+    }
+
+    private func clearAllRevealedPasswords() {
+        for task in revealHideTasks.values {
+            task.cancel()
+        }
+        revealHideTasks.removeAll()
+        revealedPasswords.removeAll()
+        verifyMasterPassword = ""
+        revealErrorMsg = nil
+    }
+
+    @ViewBuilder
+    private func imapRevealVerifySheet(_ target: ImapAccountPublic) -> some View {
+        let bio = TouchIDKeychain.biometryAvailable()
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.14))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(revealAutoCopy ? "验证身份以复制邮箱授权码" : "验证身份以查看邮箱授权码")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("\(target.label.nilIfBlank ?? target.username) · \(target.username)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Text("服务端需重新验证你的身份后才会解密返回该邮箱的授权码；反显内容将在 60 秒后自动隐藏。")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+
+            if let revealErrorMsg {
+                Text(revealErrorMsg)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.red.opacity(0.08)))
+            }
+
+            if store.hasSavedTouchID && bio.available {
+                Button {
+                    Task { await verifyRevealWithTouchID(target) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if verifyingReveal {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "touchid")
+                        }
+                        Text("使用 Touch ID 验证")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(ApplePillButtonStyle(isProminent: true, height: 34, cornerRadius: 9))
+                .disabled(verifyingReveal)
+
+                HStack {
+                    Divider()
+                    Text("或输入主密码")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                    Divider()
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("主密码")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                SecureField("请输入 NonePwd 主密码", text: $verifyMasterPassword)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(verifyingReveal)
+                    .onSubmit {
+                        if !verifyMasterPassword.isEmpty && !verifyingReveal {
+                            Task { await verifyRevealWithMasterPassword(target) }
+                        }
+                    }
+            }
+
+            HStack(spacing: 10) {
+                Spacer()
+                Button("取消") {
+                    verifyMasterPassword = ""
+                    revealErrorMsg = nil
+                    revealTargetAccount = nil
+                }
+                .buttonStyle(ApplePillButtonStyle(isProminent: false, height: 30, cornerRadius: 8))
+                .disabled(verifyingReveal)
+                .keyboardShortcut(.cancelAction)
+
+                Button {
+                    Task { await verifyRevealWithMasterPassword(target) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if verifyingReveal {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text(verifyingReveal ? "验证中..." : (revealAutoCopy ? "验证并复制" : "验证并查看"))
+                    }
+                }
+                .buttonStyle(ApplePillButtonStyle(isProminent: !(store.hasSavedTouchID && bio.available), height: 30, cornerRadius: 8))
+                .disabled(verifyingReveal || verifyMasterPassword.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+    }
+
+    private func verifyRevealWithMasterPassword(_ target: ImapAccountPublic) async {
+        verifyingReveal = true
+        revealErrorMsg = nil
+        defer { verifyingReveal = false }
+        do {
+            let pw = try await store.revealImapPassword(
+                accountId: target.id,
+                masterPassword: verifyMasterPassword
+            )
+            verifyMasterPassword = ""
+            revealTargetAccount = nil
+            storeRevealedPassword(pw, for: target)
+        } catch {
+            revealErrorMsg = error.localizedDescription
+        }
+    }
+
+    private func verifyRevealWithTouchID(_ target: ImapAccountPublic) async {
+        verifyingReveal = true
+        revealErrorMsg = nil
+        defer { verifyingReveal = false }
+        do {
+            let pw = try await store.revealImapPasswordWithTouchID(accountId: target.id)
+            verifyMasterPassword = ""
+            revealTargetAccount = nil
+            storeRevealedPassword(pw, for: target)
+        } catch {
+            revealErrorMsg = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Bulk Export 2FA (otpauth:// .txt / .2fas)
+
+public struct ExportTotpSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject public var store: VaultStore
+
+    private enum ExportFormat: String, CaseIterable, Identifiable {
+        case otpauthTxt = "txt"
+        case twoFasJson = "2fas"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .otpauthTxt: return "otpauth:// 链接列表 (.txt)"
+            case .twoFasJson: return "2FAS 标准备份 (.2fas)"
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .otpauthTxt: return "每行一条标准 otpauth://totp/... 链接，通用兼容 OtpBar、Bitwarden、Aegis 等"
+            case .twoFasJson: return "标准 2FAS v4 JSON 格式，完整保留服务名、账号、位数与周期"
+            }
+        }
+    }
+
+    @State private var format: ExportFormat = .otpauthTxt
+    @State private var exportedURL: URL? = nil
+    @State private var exportedCount = 0
+    @State private var errorMsg: String? = nil
+
+    private var entries: [VaultStore.CanonicalOtpEntry] {
+        store.items.compactMap { VaultStore.buildCanonicalOtpEntry(for: $0) }
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.orange.opacity(0.15))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.orange)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("导出全部 2FA 验证器")
+                        .font(.system(size: 17, weight: .semibold))
+                    Text("将当前已解锁密码库中的所有 TOTP 密钥导出，便于迁移至 OtpBar 或其他验证器")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("共 \(entries.count) 项")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+            }
+
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.orange)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("安全提示：导出文件为明文 2FA 密钥")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("导出文件将以 0600 仅当前用户可读权限保存，但仍包含未加密的 TOTP 密钥。导入 OtpBar 或目标验证器完成后，请立即彻底删除该文件。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.orange.opacity(0.10))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
+            )
+
+            if let errorMsg {
+                Text(errorMsg)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 9).fill(Color.red.opacity(0.08)))
+            }
+
+            if let exportedURL {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Color(red: 0.14, green: 0.62, blue: 0.30))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("已成功导出 \(exportedCount) 项 2FA 密钥")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(exportedURL.path)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("在访达中显示") {
+                        NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
+                    }
+                    .buttonStyle(ApplePillButtonStyle(isProminent: false, height: 26, cornerRadius: 7))
+                }
+                .padding(12)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.green.opacity(0.09))
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("导出格式")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+
+                InsetGroupCard {
+                    VStack(spacing: 0) {
+                        ForEach(Array(ExportFormat.allCases.enumerated()), id: \.element.id) { idx, option in
+                            if idx > 0 { Divider().padding(.leading, 14) }
+                            Button {
+                                format = option
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: format == option ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(format == option ? Color.accentColor : .secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(option.title)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(.primary)
+                                        Text(option.subtitle)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            if !entries.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("将导出的条目预览 (\(entries.count))")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+
+                    ScrollView {
+                        InsetGroupCard {
+                            VStack(spacing: 0) {
+                                ForEach(Array(entries.enumerated()), id: \.element.itemId) { idx, entry in
+                                    if idx > 0 { Divider().padding(.leading, 14) }
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(entry.issuer)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                            Text(entry.account)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Text("\(entry.config.digits)位 · \(entry.config.period)s")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 170)
+                }
+            } else {
+                Text("当前已解锁的密码库中没有可导出的 2FA (TOTP) 条目。")
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            }
+
+            HStack(spacing: 10) {
+                Spacer()
+                Button("关闭") {
+                    dismiss()
+                }
+                .buttonStyle(ApplePillButtonStyle(isProminent: false, height: 30, cornerRadius: 8))
+                .keyboardShortcut(.cancelAction)
+
+                Button {
+                    runExportPanel()
+                } label: {
+                    Label("选择保存位置并导出…", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(ApplePillButtonStyle(isProminent: true, height: 30, cornerRadius: 8))
+                .disabled(entries.isEmpty)
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 20)
+        .frame(width: 540)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func runExportPanel() {
+        errorMsg = nil
+        let dateFmt = DateFormatter()
+        dateFmt.dateFormat = "yyyyMMdd"
+        let stamp = dateFmt.string(from: Date())
+
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        switch format {
+        case .otpauthTxt:
+            panel.nameFieldStringValue = "nonepwd-2fa-\(stamp).txt"
+            panel.allowedContentTypes = [.plainText]
+        case .twoFasJson:
+            panel.nameFieldStringValue = "nonepwd-2fa-\(stamp).2fas"
+            panel.allowedContentTypes = [UTType(filenameExtension: "2fas") ?? .json]
+        }
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let data: Data
+            let count: Int
+            switch format {
+            case .otpauthTxt:
+                let built = VaultStore.buildOtpAuthExportText(items: store.items)
+                data = Data(built.text.utf8)
+                count = built.count
+            case .twoFasJson:
+                let built = try VaultStore.buildTwoFasExportData(items: store.items)
+                data = built.data
+                count = built.count
+            }
+            try PrefsStore.writeSecureFile(data, to: url)
+            exportedURL = url
+            exportedCount = count
+        } catch {
+            errorMsg = "导出失败：\(error.localizedDescription)"
         }
     }
 }

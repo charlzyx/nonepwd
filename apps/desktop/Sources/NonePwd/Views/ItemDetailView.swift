@@ -6,6 +6,8 @@ public struct ItemDetailView: View {
 
     @State private var showCardNumber = false
     @State private var confirmDelete = false
+    @State private var showTotpQrPopover = false
+    @State private var showRawOtpUri = false
 
     private var totp: TotpResult? { store.totpSnapshot[item.id] }
     private var emailOtp: DecryptedEmailPayload? { store.latestMatchingEmail(for: item) }
@@ -427,6 +429,21 @@ public struct ItemDetailView: View {
                 CountdownRing(remainingSeconds: totp.remainingSeconds, period: totp.period)
 
                 Button {
+                    showTotpQrPopover.toggle()
+                } label: {
+                    Image(systemName: "qrcode")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary.opacity(0.8))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("显示 2FA 二维码 / otpauth:// 链接")
+                .popover(isPresented: $showTotpQrPopover, arrowEdge: .bottom) {
+                    totpQrPopoverContent
+                }
+
+                Button {
                     store.copySecret(totp.code, label: "2FA 验证码")
                 } label: {
                     Image(systemName: "doc.on.doc")
@@ -441,6 +458,96 @@ public struct ItemDetailView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 9.5)
             .frame(minHeight: 40)
+        }
+    }
+
+    @ViewBuilder
+    private var totpQrPopoverContent: some View {
+        let entry = VaultStore.buildCanonicalOtpEntry(for: item)
+        VStack(spacing: 12) {
+            VStack(spacing: 3) {
+                Text(entry?.issuer ?? item.title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
+                if let acc = entry?.account.nilIfBlank {
+                    Text(acc)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            if let entry, let qrImg = VaultStore.renderQrCodeImage(for: entry.uri, moduleScale: 10, quietModules: 4) {
+                Image(nsImage: qrImg)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 220, height: 220)
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.white)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.08), lineWidth: 1)
+                    )
+
+                Text("使用 OtpBar 屏幕扫码或手机验证器扫描即可快速迁移")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+
+                if showRawOtpUri {
+                    Text(entry.uri)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.primary.opacity(0.05))
+                        )
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        store.copySecret(entry.uri, label: "2FA otpauth:// 链接", autoClear: true)
+                    } label: {
+                        Label("复制 otpauth://", systemImage: "doc.on.doc")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(ApplePillButtonStyle(isProminent: true, height: 28, cornerRadius: 7))
+
+                    Button {
+                        store.copySecret(entry.config.secret, label: "2FA 密钥", autoClear: true)
+                    } label: {
+                        Text("复制密钥")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(ApplePillButtonStyle(isProminent: false, height: 28, cornerRadius: 7))
+
+                    Button {
+                        showRawOtpUri.toggle()
+                    } label: {
+                        Image(systemName: showRawOtpUri ? "eye.slash" : "eye")
+                            .font(.system(size: 11.5))
+                    }
+                    .buttonStyle(ApplePillButtonStyle(isProminent: false, height: 28, cornerRadius: 7))
+                    .help(showRawOtpUri ? "隐藏链接明文" : "查看链接明文")
+                }
+            } else {
+                Text("无法为此条目的 2FA 密钥生成标准二维码")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .padding(16)
+            }
+        }
+        .padding(16)
+        .frame(width: 296)
+        .onDisappear {
+            showRawOtpUri = false
         }
     }
 

@@ -86,6 +86,12 @@ struct NonePwdApp: App {
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
                 .disabled(!store.isUnlocked)
+
+                Button("导出全部 2FA…") {
+                    guard store.isUnlocked else { return }
+                    store.showExportTotpSheet = true
+                }
+                .disabled(!store.isUnlocked)
             }
 
             CommandGroup(after: .sidebar) {

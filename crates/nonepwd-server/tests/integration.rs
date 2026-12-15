@@ -888,6 +888,120 @@ async fn full_api_ws_webhook_email_filter_batch_and_imap_idle_e2e() {
     }
     assert_eq!(got_imap_otp.as_deref(), Some("928374"));
 
+    // Verify IMAP app-password reveal endpoints (owner + authVerifier required)
+    let (st_rev_unauth, _) = http_json(
+        srv.addr,
+        "POST",
+        "/api/imap/reveal",
+        None,
+        Some(json!({ "authVerifier": verifier })),
+    )
+    .await;
+    assert_eq!(st_rev_unauth, 401);
+
+    // Create a service account and verify it gets 403 on IMAP reveal
+    let (st_sa_create, _) = http_json(
+        srv.addr,
+        "POST",
+        "/api/service-accounts",
+        Some(&token),
+        Some(json!({
+            "id": "sa_imap_reveal_test",
+            "name": "CI",
+            "authSecret": "sa-secret-xyz",
+            "vaultKeys": [{ "vaultId": personal_id, "encryptedVaultKey": "v1.k" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_sa_create, 201);
+    let (st_sa_auth, sa_auth_json) = http_json(
+        srv.addr,
+        "POST",
+        "/api/auth/service-account",
+        None,
+        Some(json!({ "tokenId": "sa_imap_reveal_test", "authSecret": "sa-secret-xyz" })),
+    )
+    .await;
+    assert_eq!(st_sa_auth, 200);
+    let sa_token = sa_auth_json["token"].as_str().unwrap().to_string();
+
+    let (st_rev_sa, _) = http_json(
+        srv.addr,
+        "POST",
+        "/api/imap/reveal",
+        Some(&sa_token),
+        Some(json!({ "authVerifier": verifier })),
+    )
+    .await;
+    assert_eq!(st_rev_sa, 403);
+
+    let (st_rev_bad_pw, _) = http_json(
+        srv.addr,
+        "POST",
+        "/api/imap/reveal",
+        Some(&token),
+        Some(json!({ "authVerifier": "wrong-verifier" })),
+    )
+    .await;
+    assert_eq!(st_rev_bad_pw, 401);
+
+    let (st_rev_missing_id, _) = http_json(
+        srv.addr,
+        "POST",
+        "/api/imap/accounts/does-not-exist/reveal",
+        Some(&token),
+        Some(json!({ "authVerifier": verifier })),
+    )
+    .await;
+    assert_eq!(st_rev_missing_id, 404);
+
+    let (st_rev_legacy, rev_legacy_json) = http_json(
+        srv.addr,
+        "POST",
+        "/api/imap/reveal",
+        Some(&token),
+        Some(json!({ "authVerifier": verifier })),
+    )
+    .await;
+    assert_eq!(st_rev_legacy, 200);
+    assert_eq!(rev_legacy_json["ok"], true);
+    assert_eq!(rev_legacy_json["password"], "app-password-123");
+    assert_eq!(rev_legacy_json["username"], "me@example.com");
+
+    // Multi-account create + per-account reveal (also accepts authHash alias)
+    let (st_acc2, acc2_json) = http_json(
+        srv.addr,
+        "POST",
+        "/api/imap/accounts",
+        Some(&token),
+        Some(json!({
+            "label": "QQ Backup",
+            "enabled": false,
+            "host": "imap.qq.com",
+            "port": 993,
+            "tls": true,
+            "username": "backup@qq.com",
+            "password": "qq-auth-code-xyz"
+        })),
+    )
+    .await;
+    assert_eq!(st_acc2, 201);
+    let acc2_id = acc2_json["account"]["id"].as_str().unwrap().to_string();
+
+    let (st_rev_acc2, rev_acc2_json) = http_json(
+        srv.addr,
+        "POST",
+        &format!("/api/imap/accounts/{acc2_id}/reveal"),
+        Some(&token),
+        Some(json!({ "authHash": verifier })),
+    )
+    .await;
+    assert_eq!(st_rev_acc2, 200);
+    assert_eq!(rev_acc2_json["ok"], true);
+    assert_eq!(rev_acc2_json["id"], acc2_id);
+    assert_eq!(rev_acc2_json["username"], "backup@qq.com");
+    assert_eq!(rev_acc2_json["password"], "qq-auth-code-xyz");
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&data_dir);
     let _ = fs::remove_dir_all(&web_dir);

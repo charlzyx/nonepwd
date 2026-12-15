@@ -41,8 +41,9 @@ enum NpCoreTestsMain {
         try testAesGcmEncryptDecryptWithCardAndIdentity()
         try testTotpAndImportParsers()
         try testQrCodeScannerDecodeSyntheticOtpAuth()
+        try testTotpQrRenderingAndBulkExportRoundtrip()
         try testSecurityHardeningHelpers()
-        print("All 5 NonePwd Swift/Rust-FFI core tests passed.")
+        print("All 6 NonePwd Swift/Rust-FFI core tests passed.")
     }
 
     static func testSecretKeyAndDualKeyDerivation() throws {
@@ -191,6 +192,67 @@ enum NpCoreTestsMain {
             expectedUri,
         ])
         try expectEqual(normalized, [expectedUri], "normalized deduplicated otpauth payloads")
+    }
+
+    static func testTotpQrRenderingAndBulkExportRoundtrip() throws {
+        let item1 = VaultItemPayload(
+            id: "totp-1",
+            vaultId: "v1",
+            category: .login,
+            title: "GitHub",
+            username: "octocat@example.com",
+            totp: "JBSWY3DPEHPK3PXP",
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:00:00Z"
+        )
+        let item2 = VaultItemPayload(
+            id: "totp-2",
+            vaultId: "v1",
+            category: .login,
+            title: "Cloudflare",
+            username: "ops@example.com",
+            totp: "otpauth://totp/Cloudflare:ops@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Cloudflare&digits=8&period=60&algorithm=SHA256",
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:00:00Z"
+        )
+        let itemNoTotp = VaultItemPayload(
+            id: "no-totp",
+            vaultId: "v1",
+            category: .login,
+            title: "NoOtp",
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:00:00Z"
+        )
+
+        // 1. Canonical entry + crisp QR code rendering decodes cleanly via Vision QrCodeScanner
+        guard let canonical1 = VaultStore.buildCanonicalOtpEntry(for: item1) else {
+            throw TestAssertError.failed("Expected canonical OTP entry for item1")
+        }
+        try expectTrue(canonical1.uri.hasPrefix("otpauth://totp/"), "canonical URI prefix")
+        try expectTrue(canonical1.uri.contains("secret=JBSWY3DPEHPK3PXP"), "canonical URI secret")
+        guard let qrImg = VaultStore.renderQrCodeImage(for: canonical1.uri) else {
+            throw TestAssertError.failed("Expected rendered QR NSImage")
+        }
+        let decodedQr = QrCodeScanner.decodePayloads(from: qrImg)
+        try expectEqual(decodedQr, [canonical1.uri], "rendered QR round-trip decodes to exact otpauth URI")
+
+        // 2. Bulk .txt export round-trips cleanly through Rust parseAuthenticatorExport
+        let txtExport = VaultStore.buildOtpAuthExportText(items: [item1, item2, itemNoTotp])
+        try expectEqual(txtExport.count, 2, "txt export count")
+        let parsedTxt = try NpCoreBridge.parseAuthenticatorExport(txtExport.text)
+        try expectEqual(parsedTxt.count, 2, "parsed txt export count")
+        try expectEqual(parsedTxt[0].secret, "JBSWY3DPEHPK3PXP")
+        try expectEqual(parsedTxt[1].digits, 8)
+        try expectEqual(parsedTxt[1].period, 60)
+
+        // 3. Bulk .2fas JSON export round-trips cleanly through Rust parseAuthenticatorExport
+        let twoFasExport = try VaultStore.buildTwoFasExportData(items: [item1, item2, itemNoTotp])
+        try expectEqual(twoFasExport.count, 2, "2fas export count")
+        let twoFasStr = String(data: twoFasExport.data, encoding: .utf8) ?? ""
+        let parsedTwoFas = try NpCoreBridge.parseAuthenticatorExport(twoFasStr)
+        try expectEqual(parsedTwoFas.count, 2, "parsed 2fas export count")
+        try expectEqual(parsedTwoFas[0].issuer, "GitHub")
+        try expectEqual(parsedTwoFas[1].issuer, "Cloudflare")
     }
 
     static func testSecurityHardeningHelpers() throws {

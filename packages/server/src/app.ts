@@ -1167,6 +1167,92 @@ export function createNonePwdServer(
     return c.json({ imap: imapWorker.getPublicConfig() });
   });
 
+  async function handleImapReveal(c: Context, pathId?: string): Promise<Response> {
+    const ownerOrRes = requireOwner(c);
+    if (ownerOrRes instanceof Response) return ownerOrRes;
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      id?: string;
+      authVerifier?: string;
+      authHash?: string;
+    };
+    const verifier = (body.authVerifier ?? body.authHash ?? '').trim();
+    if (!verifier) {
+      return c.json({ error: 'Missing authVerifier' }, 400);
+    }
+
+    const account = db.sqlite
+      .prepare('SELECT auth_verifier_hash FROM account WHERE id = 1')
+      .get() as { auth_verifier_hash: string } | undefined;
+    if (!account) {
+      return c.json({ error: 'Account not initialized' }, 404);
+    }
+
+    if (!verifySecret(verifier, account.auth_verifier_hash)) {
+      return c.json({ error: 'Invalid credentials' }, 401);
+    }
+
+    const targetId = (pathId ?? body.id ?? '').trim() || undefined;
+    let stored: { id: string; host: string; username: string; password_enc: string } | undefined;
+
+    const hasAccountsTable = Boolean(
+      db.sqlite
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'imap_accounts'")
+        .get()
+    );
+
+    if (hasAccountsTable) {
+      if (targetId) {
+        stored = db.sqlite
+          .prepare('SELECT id, host, username, password_enc FROM imap_accounts WHERE id = ?')
+          .get(targetId) as
+          | { id: string; host: string; username: string; password_enc: string }
+          | undefined;
+      } else {
+        stored = db.sqlite
+          .prepare(
+            'SELECT id, host, username, password_enc FROM imap_accounts ORDER BY enabled DESC, rowid ASC LIMIT 1'
+          )
+          .get() as
+          | { id: string; host: string; username: string; password_enc: string }
+          | undefined;
+      }
+    }
+
+    if (!stored && (!targetId || targetId === 'legacy-1' || targetId === '1')) {
+      const legacy = db.sqlite
+        .prepare('SELECT host, username, password_enc FROM imap_config WHERE id = 1')
+        .get() as { host: string; username: string; password_enc: string } | undefined;
+      if (legacy && (legacy.host || legacy.username || legacy.password_enc)) {
+        stored = { id: 'legacy-1', ...legacy };
+      }
+    }
+
+    if (!stored) {
+      return c.json({ error: 'IMAP account not found' }, 404);
+    }
+    if (!stored.password_enc) {
+      return c.json({ error: 'IMAP account has no saved password' }, 404);
+    }
+
+    const password = db.decryptLocalSecret(stored.password_enc);
+    if (!password) {
+      return c.json({ error: 'Failed to decrypt IMAP password' }, 500);
+    }
+
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      ok: true,
+      id: stored.id,
+      username: stored.username,
+      host: stored.host,
+      password,
+    });
+  }
+
+  app.post('/api/imap/reveal', (c) => handleImapReveal(c));
+  app.post('/api/imap/accounts/:id/reveal', (c) => handleImapReveal(c, c.req.param('id')));
+
   app.post('/api/imap/test', async (c) => {
     const ownerOrRes = requireOwner(c);
     if (ownerOrRes instanceof Response) return ownerOrRes;

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreImage
 import Foundation
 
 public enum SidebarDestination: Hashable, Identifiable {
@@ -213,6 +214,7 @@ public final class VaultStore: ObservableObject {
     @Published public var editingItem: VaultItemPayload?
     @Published public var showEditor = false
     @Published public var showImportSheet = false
+    @Published public var showExportTotpSheet = false
     @Published public var showImapSheet = false
     @Published public var showEmailFilterSheet = false
     @Published public var showExtensionSheet = false
@@ -744,7 +746,8 @@ public final class VaultStore: ObservableObject {
         _ path: String,
         method: String = "GET",
         bodyObj: Any? = nil,
-        skipAuth: Bool = false
+        skipAuth: Bool = false,
+        lockOnUnauthorized: Bool = true
     ) async throws -> T {
         let base = normalizedServerBase()
         guard let url = URL(string: "\(base)\(path)") else {
@@ -766,12 +769,11 @@ public final class VaultStore: ObservableObject {
         let (data, response) = try await sessionForBase(base).data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status < 200 || status >= 300 {
-            if status == 401 && !skipAuth && isUnlocked {
+            let errMessage: String? = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            if status == 401 && !skipAuth && isUnlocked && lockOnUnauthorized {
                 lock()
             }
-            if let errObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let msg = errObj["error"] as? String
-            {
+            if let msg = errMessage {
                 throw NpCoreError.rustError(msg)
             }
             throw NpCoreError.rustError("请求失败 (HTTP \(status))")
@@ -1674,6 +1676,208 @@ public final class VaultStore: ObservableObject {
         if let cfg = res.imap {
             imapConfig = cfg
         }
+    }
+
+    public func revealImapPassword(accountId: String, masterPassword: String) async throws -> String {
+        guard !masterPassword.isEmpty else {
+            throw NpCoreError.rustError("请输入主密码")
+        }
+        guard let cleanSK = secretKey.nilIfBlank else {
+            throw NpCoreError.rustError("缺少 Secret Key (NP3-...)，请重新用主密码登录")
+        }
+
+        let params: AuthParamsResponse = try await apiRequest("/api/auth/params", skipAuth: true)
+        guard params.initialized,
+              let salt = params.kdfSalt,
+              let iters = params.kdfIterations
+        else {
+            throw NpCoreError.rustError("服务端尚未初始化")
+        }
+
+        let safeIters = Self.clampKdfIterations(iters)
+        let derived = try NpCoreBridge.deriveAccountKeys(
+            masterPassword: masterPassword,
+            secretKey: cleanSK,
+            kdfSaltB64: salt,
+            iterations: safeIters
+        )
+
+        return try await requestRevealImapPassword(accountId: accountId, authVerifier: derived.authVerifierB64)
+    }
+
+    public func revealImapPasswordWithTouchID(accountId: String) async throws -> String {
+        let creds = try await TouchIDKeychain.authenticateAndLoadQuickUnlock(
+            reason: "验证身份以查看已保存的邮箱授权码"
+        )
+        guard let verifier = creds.authVerifierB64?.nilIfBlank else {
+            throw NpCoreError.rustError("钥匙串中未保存验证凭据，请改用主密码验证")
+        }
+        let currentBase = normalizedServerBase()
+        let savedBase = Self.normalizeServerBase(creds.serverURL)
+        guard currentBase == savedBase else {
+            throw NpCoreError.rustError("当前服务端与 Touch ID 绑定服务端不一致，请改用主密码验证")
+        }
+        return try await requestRevealImapPassword(accountId: accountId, authVerifier: verifier)
+    }
+
+    private func requestRevealImapPassword(accountId: String, authVerifier: String) async throws -> String {
+        let safeId = accountId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? accountId
+        do {
+            let res: ImapRevealResponse = try await apiRequest(
+                "/api/imap/accounts/\(safeId)/reveal",
+                method: "POST",
+                bodyObj: ["authVerifier": authVerifier],
+                lockOnUnauthorized: false
+            )
+            return res.password
+        } catch let err as NpCoreError {
+            if case .rustError(let msg) = err {
+                if msg == "Invalid credentials" {
+                    throw NpCoreError.rustError("主密码验证失败，请检查后重试")
+                }
+                if msg == "Unauthorized" {
+                    lock()
+                    throw NpCoreError.rustError("会话已过期，请重新解锁密码库")
+                }
+            }
+            throw err
+        }
+    }
+
+    // MARK: - TOTP QR Code & Bulk 2FA Export
+
+    public struct CanonicalOtpEntry: Sendable, Equatable {
+        public let itemId: String
+        public let title: String
+        public let issuer: String
+        public let account: String
+        public let uri: String
+        public let config: ParsedTotpConfig
+    }
+
+    nonisolated public static func buildCanonicalOtpEntry(for item: VaultItemPayload) -> CanonicalOtpEntry? {
+        guard let rawTotp = item.totp?.nilIfBlank else { return nil }
+        guard let parsed = try? NpCoreBridge.parseOtpInput(rawTotp) else { return nil }
+
+        let issuer = parsed.issuer?.nilIfBlank
+            ?? item.title.nilIfBlank
+            ?? "NonePwd"
+        let account = parsed.account?.nilIfBlank
+            ?? item.username?.nilIfBlank
+            ?? item.emailAlias?.nilIfBlank
+            ?? item.title.nilIfBlank
+            ?? "account"
+
+        guard let uri = try? NpCoreBridge.buildOtpAuthUri(
+            secret: parsed.secret,
+            account: account,
+            issuer: issuer,
+            digits: parsed.digits,
+            period: parsed.period,
+            algorithm: parsed.algorithm
+        ) else {
+            return nil
+        }
+
+        return CanonicalOtpEntry(
+            itemId: item.id,
+            title: item.title,
+            issuer: issuer,
+            account: account,
+            uri: uri,
+            config: parsed
+        )
+    }
+
+    nonisolated public static func buildOtpAuthExportText(items: [VaultItemPayload]) -> (text: String, count: Int) {
+        let entries = items.compactMap { buildCanonicalOtpEntry(for: $0) }
+        let lines = entries.map(\.uri)
+        return (lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n"), entries.count)
+    }
+
+    nonisolated public static func buildTwoFasExportData(items: [VaultItemPayload]) throws -> (data: Data, count: Int) {
+        let entries = items.compactMap { buildCanonicalOtpEntry(for: $0) }
+        let services: [[String: Any]] = entries.enumerated().map { idx, entry in
+            let label = entry.issuer.isEmpty ? entry.account : "\(entry.issuer):\(entry.account)"
+            return [
+                "name": entry.issuer,
+                "secret": entry.config.secret,
+                "order": ["position": idx],
+                "otp": [
+                    "link": entry.uri,
+                    "label": label,
+                    "account": entry.account,
+                    "issuer": entry.issuer,
+                    "digits": entry.config.digits,
+                    "period": entry.config.period,
+                    "algorithm": entry.config.algorithm,
+                    "tokenType": "TOTP",
+                    "source": "Link",
+                ],
+            ]
+        }
+        let root: [String: Any] = [
+            "schemaVersion": 4,
+            "appVersionCode": 4000000,
+            "appVersionName": "NonePwd",
+            "appOrigin": "nonepwd",
+            "groups": [] as [Any],
+            "services": services,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+        return (data, entries.count)
+    }
+
+    nonisolated public static func renderQrCodeImage(
+        for text: String,
+        moduleScale: Int = 10,
+        quietModules: Int = 4
+    ) -> NSImage? {
+        guard !text.isEmpty,
+              let filter = CIFilter(name: "CIQRCodeGenerator")
+        else { return nil }
+
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let rawOutput = filter.outputImage else { return nil }
+
+        let rawCG: CGImage
+        if let direct = rawOutput.cgImage {
+            rawCG = direct
+        } else if let rendered = CIContext(options: [.useSoftwareRenderer: true])
+            .createCGImage(rawOutput, from: rawOutput.extent)
+        {
+            rawCG = rendered
+        } else {
+            return nil
+        }
+
+        let scale = max(2, moduleScale)
+        let quiet = max(2, quietModules) * scale
+        let width = rawCG.width * scale + quiet * 2
+        let height = rawCG.height * scale + quiet * 2
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.interpolationQuality = .none
+        ctx.draw(
+            rawCG,
+            in: CGRect(x: quiet, y: quiet, width: rawCG.width * scale, height: rawCG.height * scale)
+        )
+        guard let cg = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: width, height: height))
     }
 
     public func testImapAccount(_ payload: ImapAccountSavePayload) async throws -> ImapTestResponse {

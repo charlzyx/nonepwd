@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Cloud,
+  Eye,
+  EyeOff,
   Filter,
   HardDrive,
   Inbox,
+  KeyRound,
   Pencil,
   Plus,
   RefreshCw,
@@ -100,6 +103,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialFocus }) => {
     updateSettings,
     saveImapAccount,
     deleteImapAccount,
+    revealImapPassword,
     testImapConfig,
     syncImapNow,
     getEmailFilter,
@@ -140,6 +144,63 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialFocus }) => {
   const [syncingAccountId, setSyncingAccountId] = useState<string | null>(null);
   const [imapNotice, setImapNotice] = useState<string | null>(null);
   const [imapError, setImapError] = useState<string | null>(null);
+  const [revealedPasswords, setRevealedPasswords] = useState<Record<string, string>>({});
+  const revealTimersRef = useRef<Record<string, number>>({});
+  const [revealPromptAccountId, setRevealPromptAccountId] = useState<string | null>(null);
+  const [revealMasterPassword, setRevealMasterPassword] = useState('');
+  const [revealingBusy, setRevealingBusy] = useState(false);
+  const [revealError, setRevealError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timers = revealTimersRef.current;
+    return () => {
+      Object.values(timers).forEach((t) => window.clearTimeout(t));
+    };
+  }, []);
+
+  const hideRevealedPassword = (accountId: string) => {
+    const timer = revealTimersRef.current[accountId];
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      delete revealTimersRef.current[accountId];
+    }
+    setRevealedPasswords((prev) => {
+      if (!(accountId in prev)) return prev;
+      const next = { ...prev };
+      delete next[accountId];
+      return next;
+    });
+  };
+
+  const handleSubmitReveal = async (accountId: string) => {
+    if (!revealMasterPassword) {
+      setRevealError('请输入主密码');
+      return;
+    }
+    setRevealingBusy(true);
+    setRevealError(null);
+    try {
+      const pw = await revealImapPassword(accountId, revealMasterPassword);
+      setRevealMasterPassword('');
+      setRevealPromptAccountId(null);
+      const prevTimer = revealTimersRef.current[accountId];
+      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+      setRevealedPasswords((prev) => ({ ...prev, [accountId]: pw }));
+      revealTimersRef.current[accountId] = window.setTimeout(() => {
+        delete revealTimersRef.current[accountId];
+        setRevealedPasswords((prev) => {
+          const next = { ...prev };
+          delete next[accountId];
+          return next;
+        });
+      }, 60_000);
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : '验证失败';
+      setRevealError(raw === 'Invalid credentials' ? '主密码不正确，请重试' : raw);
+    } finally {
+      setRevealingBusy(false);
+    }
+  };
 
   const [filterConfig, setFilterConfig] = useState<EmailFilterConfig>(DEFAULT_FILTER);
   const [filterLoading, setFilterLoading] = useState(true);
@@ -413,6 +474,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialFocus }) => {
       setImapEnabled(true);
       setTestResult(null);
       setImapEditorOpen(false);
+      hideRevealedPassword(saved.id);
       setImapNotice(
         saved.enabled
           ? `已保存并启用「${saved.label || saved.username}」收信监听`
@@ -478,6 +540,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialFocus }) => {
     setImapError(null);
     try {
       await deleteImapAccount(acc.id);
+      hideRevealedPassword(acc.id);
+      if (revealPromptAccountId === acc.id) {
+        setRevealPromptAccountId(null);
+        setRevealMasterPassword('');
+        setRevealError(null);
+      }
       if (editingAccountId === acc.id) {
         setEditingAccountId(null);
         setEditingHasPassword(false);
@@ -920,6 +988,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialFocus }) => {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
+                        {acc.hasPassword && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                              if (revealedPasswords[acc.id]) {
+                                hideRevealedPassword(acc.id);
+                              } else if (revealPromptAccountId === acc.id) {
+                                setRevealPromptAccountId(null);
+                                setRevealMasterPassword('');
+                                setRevealError(null);
+                              } else {
+                                setRevealPromptAccountId(acc.id);
+                                setRevealMasterPassword('');
+                                setRevealError(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-50"
+                          >
+                            {revealedPasswords[acc.id] ? (
+                              <>
+                                <EyeOff className="h-3 w-3" />
+                                <span>隐藏授权码</span>
+                              </>
+                            ) : (
+                              <>
+                                <Eye className="h-3 w-3" />
+                                <span>查看授权码</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           role="switch"
@@ -975,6 +1076,83 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialFocus }) => {
                         </button>
                       </div>
                     </div>
+
+                    {revealPromptAccountId === acc.id && !revealedPasswords[acc.id] && (
+                      <div className="mt-2.5 space-y-2 rounded-md border border-border bg-card p-3">
+                        <div className="flex items-center gap-1.5 text-[11px] font-medium text-foreground">
+                          <KeyRound className="h-3.5 w-3.5 text-muted-foreground" />
+                          <span>请输入 NonePwd 主密码以临时反显该邮箱的授权码</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="password"
+                            value={revealMasterPassword}
+                            onChange={(e) => {
+                              setRevealMasterPassword(e.target.value);
+                              setRevealError(null);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleSubmitReveal(acc.id);
+                              }
+                            }}
+                            placeholder="输入主密码"
+                            autoFocus
+                            disabled={revealingBusy}
+                            className="min-w-[180px] flex-1 rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-ring"
+                          />
+                          <button
+                            type="button"
+                            disabled={revealingBusy || !revealMasterPassword}
+                            onClick={() => void handleSubmitReveal(acc.id)}
+                            className="inline-flex items-center gap-1 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/85 disabled:opacity-50"
+                          >
+                            <span>{revealingBusy ? '验证中...' : '验证并查看'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={revealingBusy}
+                            onClick={() => {
+                              setRevealPromptAccountId(null);
+                              setRevealMasterPassword('');
+                              setRevealError(null);
+                            }}
+                            className="inline-flex items-center rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            取消
+                          </button>
+                        </div>
+                        {revealError && (
+                          <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                            {revealError}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {revealedPasswords[acc.id] && (
+                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/30 bg-primary/5 px-3 py-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[10px] font-medium text-muted-foreground">
+                            邮箱授权码（60 秒后自动隐藏 · 复制后 30 秒自动清空剪贴板）
+                          </div>
+                          <div className="mt-0.5 break-all font-mono text-xs font-semibold text-foreground select-all">
+                            {revealedPasswords[acc.id]}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <CopyButton value={revealedPasswords[acc.id]} label="复制授权码" />
+                          <button
+                            type="button"
+                            onClick={() => hideRevealedPassword(acc.id)}
+                            className="rounded-md border border-border bg-background px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            隐藏
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {acc.lastError && (
                       <div className="mt-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-600 dark:text-rose-400">

@@ -397,7 +397,9 @@ public enum TouchIDKeychain {
         SecItemDelete(query as CFDictionary)
     }
 
-    public static func authenticateAndLoadQuickUnlock() async throws -> QuickUnlockCredentials {
+    public static func authenticateAndLoadQuickUnlock(
+        reason: String = "解锁 NonePwd 零知识密码库"
+    ) async throws -> QuickUnlockCredentials {
         let ctx = LAContext()
         ctx.localizedCancelTitle = "改用主密码"
 
@@ -407,7 +409,7 @@ public enum TouchIDKeychain {
 
         let authorized = try await ctx.evaluatePolicy(
             policy,
-            localizedReason: "解锁 NonePwd 零知识密码库"
+            localizedReason: reason
         )
         guard authorized else {
             throw NpCoreError.rustError("Touch ID 验证已取消")

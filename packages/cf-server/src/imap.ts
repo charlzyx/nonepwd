@@ -550,6 +550,74 @@ export async function deleteImapAccount(db: D1Database, id: string): Promise<boo
   return true;
 }
 
+export interface ImapRevealResult {
+  id: string;
+  username: string;
+  host: string;
+  password: string;
+}
+
+export async function revealImapAccountPassword(
+  db: D1Database,
+  primarySecret: string | undefined,
+  fallbackSecret: string | undefined,
+  accountId?: string
+): Promise<ImapRevealResult> {
+  await ensureLegacyImapMigrated(db);
+
+  const requestedId = accountId?.trim();
+  let stored: { id: string; host: string; username: string; password_enc: string } | null = null;
+
+  if (requestedId) {
+    stored = await db
+      .prepare('SELECT id, host, username, password_enc FROM imap_accounts WHERE id = ?')
+      .bind(requestedId)
+      .first();
+  } else {
+    stored = await db
+      .prepare(
+        'SELECT id, host, username, password_enc FROM imap_accounts ORDER BY enabled DESC, rowid ASC LIMIT 1'
+      )
+      .first();
+    if (!stored) {
+      const legacy = await db
+        .prepare(
+          "SELECT host, username, password_enc FROM imap_config WHERE id = 1 AND (host != '' OR username != '' OR password_enc != '')"
+        )
+        .first<{ host: string; username: string; password_enc: string }>();
+      if (legacy) {
+        stored = { id: 'legacy-1', ...legacy };
+      }
+    }
+  }
+
+  if (!stored) {
+    throw new ImapAccountValidationError('IMAP account not found', 404);
+  }
+  if (!stored.password_enc) {
+    throw new ImapAccountValidationError('IMAP account has no saved password', 404);
+  }
+  if (!primarySecret) {
+    throw new Error('Missing IMAP encryption key');
+  }
+
+  const password = await decryptImapPasswordWithFallback(
+    primarySecret,
+    fallbackSecret,
+    stored.password_enc
+  );
+  if (!password) {
+    throw new Error('Failed to decrypt IMAP password');
+  }
+
+  return {
+    id: stored.id,
+    username: stored.username,
+    host: stored.host,
+    password,
+  };
+}
+
 export async function resolveImapTestParams(
   db: D1Database,
   webhookSecret: string | undefined,

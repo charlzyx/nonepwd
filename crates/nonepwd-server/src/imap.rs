@@ -104,6 +104,21 @@ pub enum SaveImapError {
     Internal(String),
 }
 
+#[derive(Debug)]
+pub enum RevealImapError {
+    NotFound(String),
+    Internal(String),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImapRevealResult {
+    pub id: String,
+    pub username: String,
+    pub host: String,
+    pub password: String,
+}
+
 pub struct SavedImapAccountMeta {
     pub id: Option<String>,
     pub created: bool,
@@ -875,6 +890,71 @@ pub fn delete_imap_account_in_db(db: &NonePwdDb, id: &str) -> bool {
     }
     sync_legacy_imap_config_from_accounts_conn(&conn);
     true
+}
+
+pub fn reveal_imap_account_password_in_db(
+    db: &NonePwdDb,
+    id: Option<&str>,
+) -> Result<ImapRevealResult, RevealImapError> {
+    let conn = db.lock_conn();
+    let _ = ensure_legacy_imap_migrated_conn(&conn);
+
+    let target_id = id.map(str::trim).filter(|s| !s.is_empty());
+
+    let row: Option<(String, String, String, String)> = if let Some(req_id) = target_id {
+        conn.query_row(
+            "SELECT id, host, username, password_enc FROM imap_accounts WHERE id = ?1",
+            params![req_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| RevealImapError::Internal(format!("DB error reading IMAP account: {e}")))?
+    } else {
+        let primary = conn
+            .query_row(
+                "SELECT id, host, username, password_enc FROM imap_accounts ORDER BY enabled DESC, rowid ASC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| RevealImapError::Internal(format!("DB error reading IMAP account: {e}")))?;
+
+        if primary.is_some() {
+            primary
+        } else {
+            conn.query_row(
+                "SELECT 'legacy-1', host, username, password_enc FROM imap_config WHERE id = 1 AND (host != '' OR username != '' OR password_enc != '')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| RevealImapError::Internal(format!("DB error reading legacy IMAP config: {e}")))?
+        }
+    };
+
+    let Some((acc_id, host, username, password_enc)) = row else {
+        return Err(RevealImapError::NotFound("IMAP account not found".to_string()));
+    };
+
+    if password_enc.trim().is_empty() {
+        return Err(RevealImapError::NotFound(
+            "IMAP account has no saved password".to_string(),
+        ));
+    }
+
+    let password = db.decrypt_local_secret(&password_enc);
+    if password.is_empty() {
+        return Err(RevealImapError::Internal(
+            "Failed to decrypt IMAP password".to_string(),
+        ));
+    }
+
+    Ok(ImapRevealResult {
+        id: acc_id,
+        username,
+        host,
+        password,
+    })
 }
 
 pub fn resolve_imap_test_params_in_db(

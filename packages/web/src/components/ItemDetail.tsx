@@ -7,12 +7,20 @@ import {
   Eye,
   EyeOff,
   MailCheck,
+  QrCode,
   ShieldCheck,
   Star,
   Tag,
   Trash2,
 } from 'lucide-react';
-import { domainsMatch, generateTotp, type IdentityDetails, type VaultItemPayload } from '@nonepwd/core';
+import {
+  buildOtpAuthUri,
+  domainsMatch,
+  generateTotp,
+  parseOtpInput,
+  type IdentityDetails,
+  type VaultItemPayload,
+} from '@nonepwd/core';
 import { useVault } from '../state/VaultContext';
 import { CopyButton } from './CopyButton';
 
@@ -69,6 +77,7 @@ export const ItemDetail: React.FC<ItemDetailProps> = ({ item, onEdit, onSelectGr
   const [revealPassphrase, setRevealPassphrase] = useState(false);
   const [revealCard, setRevealCard] = useState(false);
   const [revealCustom, setRevealCustom] = useState(false);
+  const [revealOtpUri, setRevealOtpUri] = useState(false);
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const groupMenuRef = useRef<HTMLDivElement>(null);
   const [totpState, setTotpState] = useState<{
@@ -82,6 +91,7 @@ export const ItemDetail: React.FC<ItemDetailProps> = ({ item, onEdit, onSelectGr
     setRevealPassphrase(false);
     setRevealCard(false);
     setRevealCustom(false);
+    setRevealOtpUri(false);
     setGroupMenuOpen(false);
   }, [item?.id]);
 
@@ -145,6 +155,30 @@ export const ItemDetail: React.FC<ItemDetailProps> = ({ item, onEdit, onSelectGr
       }) ?? null
     );
   }, [emails, item]);
+
+  const canonicalOtpAuthUri = useMemo(() => {
+    if (!item?.totp) return null;
+    try {
+      const parsed = parseOtpInput(item.totp);
+      const issuer = parsed.issuer?.trim() || item.title.trim() || 'NonePwd';
+      const account =
+        parsed.account?.trim() ||
+        item.username?.trim() ||
+        item.emailAlias?.trim() ||
+        item.title.trim() ||
+        'account';
+      return buildOtpAuthUri({
+        secret: parsed.secret,
+        account,
+        issuer,
+        digits: parsed.digits,
+        period: parsed.period,
+        algorithm: parsed.algorithm,
+      });
+    } catch {
+      return null;
+    }
+  }, [item]);
 
   if (!item) {
     return (
@@ -459,45 +493,69 @@ export const ItemDetail: React.FC<ItemDetailProps> = ({ item, onEdit, onSelectGr
             )}
 
             {totpState && (
-              <div className="flex items-center justify-between gap-4 p-4">
-                <div className="flex items-center gap-3">
-                  <svg className="h-9 w-9 -rotate-90" viewBox="0 0 36 36">
-                    <circle
-                      cx="18"
-                      cy="18"
-                      r="15"
-                      fill="none"
-                      stroke="currentColor"
-                      className="text-border"
-                      strokeWidth="3"
-                    />
-                    <circle
-                      cx="18"
-                      cy="18"
-                      r="15"
-                      fill="none"
-                      stroke={totpState.remaining <= 5 ? '#e11d48' : 'currentColor'}
-                      className={totpState.remaining <= 5 ? '' : 'text-foreground'}
-                      strokeWidth="3"
-                      strokeDasharray="94.25"
-                      strokeDashoffset={
-                        94.25 * (1 - totpState.remaining / Math.max(1, totpState.period))
-                      }
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                  <div>
-                    <div className="font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
-                      2FA 动态码 · {totpState.remaining}s
-                    </div>
-                    <div className="mt-0.5 font-mono text-xl font-bold tracking-wider text-foreground">
-                      {totpState.code.length === 6
-                        ? `${totpState.code.slice(0, 3)} ${totpState.code.slice(3)}`
-                        : totpState.code}
+              <div className="space-y-2.5 p-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-3">
+                    <svg className="h-9 w-9 -rotate-90" viewBox="0 0 36 36">
+                      <circle
+                        cx="18"
+                        cy="18"
+                        r="15"
+                        fill="none"
+                        stroke="currentColor"
+                        className="text-border"
+                        strokeWidth="3"
+                      />
+                      <circle
+                        cx="18"
+                        cy="18"
+                        r="15"
+                        fill="none"
+                        stroke={totpState.remaining <= 5 ? '#e11d48' : 'currentColor'}
+                        className={totpState.remaining <= 5 ? '' : 'text-foreground'}
+                        strokeWidth="3"
+                        strokeDasharray="94.25"
+                        strokeDashoffset={
+                          94.25 * (1 - totpState.remaining / Math.max(1, totpState.period))
+                        }
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                    <div>
+                      <div className="font-mono text-[10px] font-medium tracking-wider text-muted-foreground uppercase">
+                        2FA 动态码 · {totpState.remaining}s
+                      </div>
+                      <div className="mt-0.5 font-mono text-xl font-bold tracking-wider text-foreground">
+                        {totpState.code.length === 6
+                          ? `${totpState.code.slice(0, 3)} ${totpState.code.slice(3)}`
+                          : totpState.code}
+                      </div>
                     </div>
                   </div>
+                  <div className="flex items-center gap-2">
+                    {canonicalOtpAuthUri && (
+                      <button
+                        type="button"
+                        onClick={() => setRevealOtpUri((v) => !v)}
+                        className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                        title="查看或复制 otpauth:// 迁移链接"
+                      >
+                        <QrCode className="h-3.5 w-3.5" />
+                        <span>{revealOtpUri ? '隐藏链接' : 'otpauth://'}</span>
+                      </button>
+                    )}
+                    <CopyButton value={totpState.code} label="复制" />
+                  </div>
                 </div>
-                <CopyButton value={totpState.code} label="复制" />
+
+                {revealOtpUri && canonicalOtpAuthUri && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2">
+                    <div className="min-w-0 flex-1 break-all font-mono text-[11px] text-muted-foreground select-all">
+                      {canonicalOtpAuthUri}
+                    </div>
+                    <CopyButton value={canonicalOtpAuthUri} label="复制链接" />
+                  </div>
+                )}
               </div>
             )}
 

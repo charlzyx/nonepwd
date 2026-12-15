@@ -1115,6 +1115,56 @@ describe('@nonepwd/cf-server', () => {
       expect(syncOneJson.scheduled).toBe(true);
       expect(syncOneJson.accounts).toHaveLength(2);
 
+      // 5b. POST /api/imap/accounts/:id/reveal and /api/imap/reveal verify authVerifier
+      const revealUnauth = await api(`/api/imap/accounts/${createdWork.account.id}/reveal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ authVerifier: authVerifierB64 }),
+      });
+      expect(revealUnauth.status).toBe(401);
+
+      const revealBadVerifier = await api(`/api/imap/accounts/${createdWork.account.id}/reveal`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ authVerifier: 'invalid-verifier' }),
+      });
+      expect(revealBadVerifier.status).toBe(401);
+
+      const revealNotFound = await api('/api/imap/accounts/nonexistent/reveal', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ authVerifier: authVerifierB64 }),
+      });
+      expect(revealNotFound.status).toBe(404);
+
+      const revealWorkRes = await api(`/api/imap/accounts/${createdWork.account.id}/reveal`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ authVerifier: authVerifierB64 }),
+      });
+      expect(revealWorkRes.status).toBe(200);
+      expect(revealWorkRes.headers.get('cache-control')).toBe('no-store');
+      const revealWorkJson = (await revealWorkRes.json()) as {
+        ok: boolean;
+        id: string;
+        username: string;
+        password: string;
+      };
+      expect(revealWorkJson.ok).toBe(true);
+      expect(revealWorkJson.id).toBe(createdWork.account.id);
+      expect(revealWorkJson.username).toBe('alice.work@gmail.com');
+      expect(revealWorkJson.password).toBe('work-app-pw-16');
+
+      const revealLegacyRes = await api('/api/imap/reveal', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ authHash: authVerifierB64 }),
+      });
+      expect(revealLegacyRes.status).toBe(200);
+      const revealLegacyJson = (await revealLegacyRes.json()) as { ok: boolean; password: string };
+      expect(revealLegacyJson.ok).toBe(true);
+      expect(revealLegacyJson.password).toBe('work-app-pw-16');
+
       // 6. Delete one account; missing id returns 404
       const delMissingRes = await api('/api/imap/accounts/nonexistent', {
         method: 'DELETE',

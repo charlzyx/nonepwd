@@ -28,8 +28,8 @@ use crate::db::{EmailFilterConfig, NonePwdDb};
 use crate::email_ingest::{ingest_pre_sealed_email, ingest_raw_email, ingest_simulated_email};
 use crate::imap::{
     compute_aggregate_imap_config, delete_imap_account_in_db, get_imap_account_by_id,
-    resolve_imap_test_params_in_db, save_imap_account_in_db, ImapTestInput, SaveImapAccountInput,
-    SaveImapError, SaveImapMode,
+    resolve_imap_test_params_in_db, reveal_imap_account_password_in_db, save_imap_account_in_db,
+    ImapTestInput, RevealImapError, SaveImapAccountInput, SaveImapError, SaveImapMode,
 };
 use crate::imap::ImapWorker;
 use crate::agent_relay::AgentRelay;
@@ -183,10 +183,15 @@ pub fn build_router(state: AppState) -> Router {
             get(handle_get_settings).patch(handle_patch_settings),
         )
         .route("/api/imap", get(handle_get_imap).put(handle_put_imap))
+        .route("/api/imap/reveal", post(handle_reveal_imap_legacy))
         .route("/api/imap/accounts", post(handle_create_imap_account))
         .route(
             "/api/imap/accounts/{id}",
             put(handle_put_imap_account).delete(handle_delete_imap_account),
+        )
+        .route(
+            "/api/imap/accounts/{id}/reveal",
+            post(handle_reveal_imap_account),
         )
         .route("/api/imap/test", post(handle_test_imap))
         .route("/api/imap/sync", post(handle_sync_imap))
@@ -2157,6 +2162,93 @@ async fn handle_delete_imap_account(
         "imap": imap,
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevealImapBody {
+    id: Option<String>,
+    auth_verifier: Option<String>,
+    auth_hash: Option<String>,
+}
+
+async fn reveal_imap_common(
+    state: &AppState,
+    headers: &HeaderMap,
+    body_bytes: Bytes,
+    path_id: Option<String>,
+) -> Response {
+    if let Err(res) = require_owner(&state.db, headers) {
+        return res;
+    }
+    let body: RevealImapBody = match parse_json_body(&body_bytes) {
+        Ok(b) => b,
+        Err(res) => return res,
+    };
+
+    let auth_verifier = body
+        .auth_verifier
+        .or(body.auth_hash)
+        .unwrap_or_default();
+    if auth_verifier.trim().is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "Missing authVerifier");
+    }
+
+    let stored_hash: Option<String> = {
+        let conn = state.db.lock_conn();
+        conn.query_row(
+            "SELECT auth_verifier_hash FROM account WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    };
+
+    let Some(auth_verifier_hash) = stored_hash else {
+        return json_err(StatusCode::NOT_FOUND, "Account not initialized");
+    };
+
+    if !verify_secret_async(auth_verifier, auth_verifier_hash).await {
+        return json_err(StatusCode::UNAUTHORIZED, "Invalid credentials");
+    }
+
+    let target_id = path_id.or(body.id);
+    match reveal_imap_account_password_in_db(&state.db, target_id.as_deref()) {
+        Ok(revealed) => {
+            let mut res = Json(json!({
+                "ok": true,
+                "id": revealed.id,
+                "username": revealed.username,
+                "host": revealed.host,
+                "password": revealed.password,
+            }))
+            .into_response();
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            res
+        }
+        Err(RevealImapError::NotFound(msg)) => json_err(StatusCode::NOT_FOUND, msg),
+        Err(RevealImapError::Internal(msg)) => json_err(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+async fn handle_reveal_imap_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body_bytes: Bytes,
+) -> Response {
+    reveal_imap_common(&state, &headers, body_bytes, Some(id)).await
+}
+
+async fn handle_reveal_imap_legacy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body_bytes: Bytes,
+) -> Response {
+    reveal_imap_common(&state, &headers, body_bytes, None).await
 }
 
 async fn handle_test_imap(

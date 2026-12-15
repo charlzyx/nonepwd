@@ -549,4 +549,83 @@ describe('@nonepwd/server E2E', () => {
     expect(extBytes[2]).toBe(0x03);
     expect(extBytes[3]).toBe(0x04);
   });
+
+  it('reveals saved IMAP app password only for owner with valid authVerifier', async () => {
+    const { url } = await spawnTestServer();
+    const secretKey = generateSecretKey();
+    const kdfSalt = toBase64Url(randomBytes(16));
+    const { masterUnlockKeyBytes, authVerifierB64 } = await deriveAccountKeys(
+      'RevealMaster#2026',
+      secretKey,
+      kdfSalt,
+      10_000
+    );
+    const rootKeyBytes = generateRawAesKey();
+    const emailKp = await generateEmailKeyPair();
+    const encryptedRootKeyset = await encryptJson(
+      masterUnlockKeyBytes,
+      { rootKeyB64: toBase64Url(rootKeyBytes), emailPrivateKeyPkcs8B64: emailKp.privateKeyPkcs8B64 },
+      AAD.ROOT_KEYSET
+    );
+
+    const setupRes = await fetch(`${url}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'imap-owner@example.com',
+        kdfSalt,
+        kdfIterations: 10_000,
+        authVerifier: authVerifierB64,
+        encryptedRootKeyset,
+        emailPublicKey: emailKp.publicKeyB64,
+        aliasDomain: 'mail.example.com',
+      }),
+    });
+    const { token } = (await setupRes.json()) as { token: string };
+
+    // Save IMAP config (disabled so no live socket connects)
+    const putRes = await fetch(`${url}/api/imap`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        enabled: false,
+        host: 'imap.qq.com',
+        port: 993,
+        tls: true,
+        username: 'owner@qq.com',
+        password: 'qq-secret-auth-code',
+      }),
+    });
+    expect(putRes.status).toBe(200);
+
+    // Wrong authVerifier -> 401
+    const badRes = await fetch(`${url}/api/imap/accounts/legacy-1/reveal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ authVerifier: 'wrong-verifier' }),
+    });
+    expect(badRes.status).toBe(401);
+
+    // Valid authVerifier -> 200 with Cache-Control: no-store
+    const okRes = await fetch(`${url}/api/imap/accounts/legacy-1/reveal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ authVerifier: authVerifierB64 }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get('cache-control')).toBe('no-store');
+    const okJson = (await okRes.json()) as { ok: boolean; password: string; username: string };
+    expect(okJson.ok).toBe(true);
+    expect(okJson.username).toBe('owner@qq.com');
+    expect(okJson.password).toBe('qq-secret-auth-code');
+
+    // Legacy /api/imap/reveal also works
+    const legacyRes = await fetch(`${url}/api/imap/reveal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ authHash: authVerifierB64 }),
+    });
+    expect(legacyRes.status).toBe(200);
+    expect(((await legacyRes.json()) as { password: string }).password).toBe('qq-secret-auth-code');
+  });
 });

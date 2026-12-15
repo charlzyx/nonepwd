@@ -47,6 +47,9 @@ public struct MainWorkspaceView: View {
         .sheet(isPresented: $store.showImportSheet) {
             ImportSheet(store: store)
         }
+        .sheet(isPresented: $store.showExportTotpSheet) {
+            ExportTotpSheet(store: store)
+        }
         .sheet(isPresented: $store.showEmailFilterSheet) {
             EmailFilterSheet(store: store)
         }
@@ -367,6 +370,16 @@ public struct MainWorkspaceView: View {
                             isSelected: false
                         ) {
                             store.showImportSheet = true
+                        }
+
+                        sidebarRow(
+                            title: "导出全部 2FA",
+                            systemImage: "qrcode.viewfinder",
+                            tint: .secondary,
+                            count: store.twoFactorItemsCount > 0 ? store.twoFactorItemsCount : nil,
+                            isSelected: false
+                        ) {
+                            store.showExportTotpSheet = true
                         }
 
                         sidebarRow(
