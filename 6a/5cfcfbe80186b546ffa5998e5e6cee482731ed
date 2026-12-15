@@ -1,0 +1,19 @@
+apps/desktop/Sources/NonePwd/Views/Sheets.swift
+  s_efc40900bd8666::t_d75903fa2c1f38 1637-1644,1865-1903,1905-1910,2046-2051,2110-2154,2217-2264,2412,2476,2484-2930
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8-2612142132.135",
+  "base_commit_sha": "6a5cfcfbe80186b546ffa5998e5e6cee482731ed",
+  "prompts": {},
+  "sessions": {
+    "s_efc40900bd8666": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "288580ae-e876-4ba1-b25a-b31b5657a604",
+        "model": "gemini-4-neon-high"
+      },
+      "human_author": "charlzyx <charlzyx@qq.com>"
+    }
+  }
+}
